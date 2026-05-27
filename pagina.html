@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>FPGA VGA Drawing Sender</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      margin: 0;
+      font-family: Arial, sans-serif;
+      background: #111;
+      color: white;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-height: 100vh;
+      padding: 12px;
+    }
+
+    h1 {
+      font-size: 20px;
+      margin: 8px 0 4px;
+      text-align: center;
+    }
+
+    p {
+      font-size: 14px;
+      color: #ccc;
+      text-align: center;
+      margin: 4px 0 12px;
+      max-width: 520px;
+    }
+
+    #drawCanvas {
+      width: 320px;
+      height: 240px;
+      max-width: 95vw;
+      max-height: 70vh;
+      background: black;
+      border: 2px solid #555;
+      touch-action: none;
+      image-rendering: pixelated;
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    button {
+      background: #2d6cdf;
+      color: white;
+      border: none;
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 15px;
+      cursor: pointer;
+    }
+
+    button:active {
+      transform: scale(0.97);
+    }
+
+    button.secondary {
+      background: #444;
+    }
+
+    button.danger {
+      background: #c0392b;
+    }
+
+    .status {
+      margin-top: 10px;
+      font-size: 14px;
+      color: #9ee493;
+      text-align: center;
+      min-height: 20px;
+    }
+
+    .dataBox {
+      margin-top: 10px;
+      padding: 8px;
+      width: 320px;
+      max-width: 95vw;
+      min-height: 48px;
+      background: #1d1d1d;
+      border: 1px solid #333;
+      border-radius: 8px;
+      font-family: Consolas, monospace;
+      font-size: 13px;
+      color: #ddd;
+      overflow-wrap: break-word;
+    }
+  </style>
+</head>
+<body>
+  <h1>Dibujo a FPGA por audio</h1>
+  <p>Dibuja en el recuadro. Cada punto se convierte a coordenadas X/Y y se transmite como tonos de audio.</p>
+
+  <canvas id="drawCanvas" width="160" height="120"></canvas>
+
+  <div class="controls">
+    <button id="startAudioBtn">Activar audio</button>
+    <button id="clearBtn" class="danger">Limpiar</button>
+    <button id="testBtn" class="secondary">Enviar prueba</button>
+  </div>
+
+  <div id="status" class="status">Audio no activado</div>
+  <div id="dataBox" class="dataBox">Último paquete: ---</div>
+
+  <script>
+    /*
+      Resolución lógica enviada a la FPGA:
+      X: 0 a 159
+      Y: 0 a 119
+
+      Formato del paquete:
+      0xFF | X | Y | 0x0F
+
+      Cada byte se transmite bit por bit, MSB primero.
+      Bit 0 = tono de 1200 Hz
+      Bit 1 = tono de 2400 Hz
+    */
+
+    const canvas = document.getElementById("drawCanvas");
+    const ctx = canvas.getContext("2d");
+    const statusText = document.getElementById("status");
+    const dataBox = document.getElementById("dataBox");
+
+    const startAudioBtn = document.getElementById("startAudioBtn");
+    const clearBtn = document.getElementById("clearBtn");
+    const testBtn = document.getElementById("testBtn");
+
+    const LOGICAL_WIDTH = 160;
+    const LOGICAL_HEIGHT = 120;
+
+    const FREQ_0 = 1200;
+    const FREQ_1 = 2400;
+    const BIT_DURATION = 0.035; // segundos por bit. Más alto = más fácil de detectar en FPGA.
+    const GAP_DURATION = 0.015; // separación corta entre paquetes.
+    const VOLUME = 0.45;
+
+    let audioCtx = null;
+    let sendTime = 0;
+    let drawing = false;
+    let lastSentX = -1;
+    let lastSentY = -1;
+
+    ctx.fillStyle = "black";
+    ctx.fillRect(0, 0, LOGICAL_WIDTH, LOGICAL_HEIGHT);
+    ctx.fillStyle = "white";
+
+    function initAudio() {
+      if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        sendTime = audioCtx.currentTime;
+      }
+
+      if (audioCtx.state === "suspended") {
+        audioCtx.resume();
+      }
+
+      statusText.textContent = "Audio activado. Ya puedes dibujar.";
+    }
+
+    function getCanvasCoordinates(event) {
+      const rect = canvas.getBoundingClientRect();
+      const clientX = event.clientX;
+      const clientY = event.clientY;
+
+      const x = Math.floor((clientX - rect.left) * LOGICAL_WIDTH / rect.width);
+      const y = Math.floor((clientY - rect.top) * LOGICAL_HEIGHT / rect.height);
+
+      return {
+        x: Math.max(0, Math.min(LOGICAL_WIDTH - 1, x)),
+        y: Math.max(0, Math.min(LOGICAL_HEIGHT - 1, y))
+      };
+    }
+
+    function drawPoint(x, y) {
+      ctx.fillStyle = "white";
+      ctx.fillRect(x, y, 1, 1);
+    }
+
+    function byteToBits(byteValue) {
+      const bits = [];
+      for (let i = 7; i >= 0; i--) {
+        bits.push((byteValue >> i) & 1);
+      }
+      return bits;
+    }
+
+    function packetToBits(packet) {
+      let bits = [];
+      for (const byteValue of packet) {
+        bits = bits.concat(byteToBits(byteValue));
+      }
+      return bits;
+    }
+
+    function playTone(frequency, startTime, duration) {
+      const oscillator = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+
+      oscillator.type = "sine";
+      oscillator.frequency.setValueAtTime(frequency, startTime);
+
+      gain.gain.setValueAtTime(0.0, startTime);
+      gain.gain.linearRampToValueAtTime(VOLUME, startTime + 0.003);
+      gain.gain.setValueAtTime(VOLUME, startTime + duration - 0.003);
+      gain.gain.linearRampToValueAtTime(0.0, startTime + duration);
+
+      oscillator.connect(gain);
+      gain.connect(audioCtx.destination);
+
+      oscillator.start(startTime);
+      oscillator.stop(startTime + duration);
+    }
+
+    function sendPacket(x, y) {
+      if (!audioCtx) {
+        statusText.textContent = "Primero presiona 'Activar audio'.";
+        return;
+      }
+
+      const packet = [0xFF, x & 0xFF, y & 0xFF, 0x0F];
+      const bits = packetToBits(packet);
+
+      const now = audioCtx.currentTime;
+      if (sendTime < now) {
+        sendTime = now + 0.02;
+      }
+
+      for (const bit of bits) {
+        const frequency = bit === 1 ? FREQ_1 : FREQ_0;
+        playTone(frequency, sendTime, BIT_DURATION);
+        sendTime += BIT_DURATION;
+      }
+
+      sendTime += GAP_DURATION;
+
+      const hexPacket = packet
+        .map(value => "0x" + value.toString(16).padStart(2, "0").toUpperCase())
+        .join(" ");
+
+      dataBox.textContent = `Último paquete: X=${x}, Y=${y} | ${hexPacket}`;
+      statusText.textContent = "Transmitiendo coordenadas por audio...";
+    }
+
+    function handleDraw(event) {
+      if (!drawing) return;
+
+      event.preventDefault();
+      const { x, y } = getCanvasCoordinates(event);
+
+      // Evita mandar muchas veces exactamente el mismo punto.
+      if (x === lastSentX && y === lastSentY) return;
+
+      lastSentX = x;
+      lastSentY = y;
+
+      drawPoint(x, y);
+      sendPacket(x, y);
+    }
+
+    canvas.addEventListener("pointerdown", (event) => {
+      initAudio();
+      drawing = true;
+      const { x, y } = getCanvasCoordinates(event);
+      lastSentX = -1;
+      lastSentY = -1;
+      drawPoint(x, y);
+      sendPacket(x, y);
+    });
+
+    canvas.addEventListener("pointermove", handleDraw);
+
+    canvas.addEventListener("pointerup", () => {
+      drawing = false;
+    });
+
+    canvas.addEventListener("pointerleave", () => {
+      drawing = false;
+    });
+
+    startAudioBtn.addEventListener("click", () => {
+      initAudio();
+      sendPacket(80, 60);
+    });
+
+    clearBtn.addEventListener("click", () => {
+      ctx.fillStyle = "black";
+      ctx.fillRect(0, 0, LOGICAL_WIDTH, LOGICAL_HEIGHT);
+      lastSentX = -1;
+      lastSentY = -1;
+      dataBox.textContent = "Último paquete: pantalla limpiada localmente";
+      statusText.textContent = "Pantalla local limpiada. En FPGA se puede limpiar con botón físico.";
+    });
+
+    testBtn.addEventListener("click", () => {
+      initAudio();
+      const testPoints = [
+        [20, 20],
+        [40, 30],
+        [60, 40],
+        [80, 50],
+        [100, 60],
+        [120, 70]
+      ];
+
+      for (const [x, y] of testPoints) {
+        drawPoint(x, y);
+        sendPacket(x, y);
+      }
+    });
+  </script>
+</body>
+</html>
